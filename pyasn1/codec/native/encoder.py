@@ -80,8 +80,18 @@ class SetEncoder(AbstractItemEncoder):
             raise error.PyAsn1Error(
                 f"ASN.1 object {value.__class__.__name__} is inconsistent")
 
-        namedTypes = value.componentType
         substrate = self.protoDict()
+
+        if getattr(value, 'isSealed', False):
+            # Sealed snapshots expose only the components that physically
+            # existed at seal time -- missing optional/defaulted fields
+            # are neither instantiated nor exported.
+            for idx, key, subValue in value._iterSealedComponents():
+                substrate[key] = encodeFun(subValue, **options)
+
+            return substrate
+
+        namedTypes = value.componentType
 
         for idx, (key, subValue) in enumerate(value.items()):
             if namedTypes and namedTypes[idx].isOptional and not value[idx].isValue:
@@ -237,6 +247,19 @@ class Encoder(object):
         self._singleItemEncoder = self.SINGLE_ITEM_ENCODER(**options)
 
     def __call__(self, pyObject, asn1Spec=None, **options):
+        require_sealed = options.pop('require_sealed', False)
+
+        if require_sealed:
+            if asn1Spec is not None:
+                raise error.PyAsn1Error(
+                    'asn1Spec is not supported when require_sealed is set')
+
+            if not isinstance(pyObject, base.Asn1Item) or not getattr(
+                    pyObject, 'isSealed', False):
+                raise error.PyAsn1Error(
+                    'Only sealed ASN.1 values can be encoded when '
+                    'require_sealed is set, got %r' % (pyObject,))
+
         return self._singleItemEncoder(
             pyObject, asn1Spec=asn1Spec, **options)
 
@@ -276,7 +299,15 @@ class Encoder(object):
 #:    >>> encode(seq)
 #:    [1, 2, 3]
 #:
-encode = SingleItemEncoder()
+#: Keyword Args
+#: ------------
+#: require_sealed: :class:`bool`
+#:     If :obj:`True`, only accept sealed ASN.1 values (see
+#:     :meth:`pyasn1.type.base.ConstructedAsn1Type.seal`) and reject any
+#:     non-None *asn1Spec*; raises :class:`~pyasn1.error.PyAsn1Error`
+#:     otherwise. Defaults to :obj:`False` to preserve previous behaviour.
+#:
+encode = Encoder()
 
 def __getattr__(attr: str):
     if newAttr := {"tagMap": "TAG_MAP", "typeMap": "TYPE_MAP"}.get(attr):

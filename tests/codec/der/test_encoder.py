@@ -659,6 +659,97 @@ class ClassConstructorTestCase(BaseTestCase):
         self.assertIs(sie._typeMap, typemap)
 
 
+class SealedEncoderTestCase(BaseTestCase):
+    def _buildSequence(self):
+        class Description(univ.Sequence):
+            componentType = namedtype.NamedTypes(
+                namedtype.NamedType('name', univ.OctetString()),
+                namedtype.OptionalNamedType('nick', univ.OctetString()),
+                namedtype.DefaultedNamedType('age', univ.Integer(40)),
+            )
+
+        description = Description()
+        description['name'] = 'Smith'
+        return description
+
+    def testSealedEncodingMatchesRegularEncoding(self):
+        value = self._buildSequence()
+        regular = encoder.encode(value)
+
+        sealed = encoder.encode(value.seal(), require_sealed=True)
+
+        assert sealed == regular
+        # default value omission preserved
+        assert sealed == bytes.fromhex('30070405536d697468')
+
+    def testExplicitDefaultIsEncodedWhenSet(self):
+        value = self._buildSequence()
+        value['age'] = 40
+
+        assert encoder.encode(value.seal(), require_sealed=True) == \
+            encoder.encode(value)
+
+    def testSetOfSortingMatchesRegularEncoding(self):
+        value = univ.SetOf(componentType=univ.OctetString())
+        value.append('z')
+        value.append('a')
+        value.append('m')
+
+        assert encoder.encode(value.seal(), require_sealed=True) == \
+            encoder.encode(value)
+
+    def testChoiceEncodingMatchesRegularEncoding(self):
+        choice = univ.Choice(componentType=namedtype.NamedTypes(
+            namedtype.NamedType('name', univ.OctetString()),
+            namedtype.NamedType('amount', univ.Boolean())))
+        choice['amount'] = True
+
+        assert encoder.encode(choice.seal(), require_sealed=True) == \
+            encoder.encode(choice)
+
+    def testUnsealedValueRejected(self):
+        value = self._buildSequence()
+
+        try:
+            encoder.encode(value, require_sealed=True)
+        except PyAsn1Error:
+            pass
+        else:
+            assert 0, 'unsealed value accepted'
+
+    def testSimpleTypeRejected(self):
+        try:
+            encoder.encode(univ.Integer(5), require_sealed=True)
+        except PyAsn1Error:
+            pass
+        else:
+            assert 0, 'simple type accepted'
+
+    def testAsn1SpecRejected(self):
+        value = self._buildSequence().seal()
+
+        try:
+            encoder.encode(value, asn1Spec=value, require_sealed=True)
+        except PyAsn1Error:
+            pass
+        else:
+            assert 0, 'asn1Spec accepted with require_sealed'
+
+    def testNonAsn1ValueRejected(self):
+        try:
+            encoder.encode('not-an-asn1-item', require_sealed=True)
+        except PyAsn1Error:
+            pass
+        else:
+            assert 0, 'non-ASN.1 value accepted'
+
+    def testDefaultBehaviourUnchanged(self):
+        value = self._buildSequence()
+
+        # without the flag, unsealed values keep encoding as before
+        assert encoder.encode(value)
+
+
 suite = unittest.TestLoader().loadTestsFromModule(sys.modules[__name__])
 
 if __name__ == '__main__':

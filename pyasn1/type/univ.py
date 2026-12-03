@@ -1690,6 +1690,7 @@ class SequenceOfAndSetOfBase(base.ConstructedAsn1Type):
             raise IndexError(exc)
 
     def __setitem__(self, idx, value):
+        self._markMutable()
         try:
             self.setComponentByPosition(idx, value)
 
@@ -1697,13 +1698,14 @@ class SequenceOfAndSetOfBase(base.ConstructedAsn1Type):
             raise IndexError(exc)
 
     def append(self, value):
+        self._markMutable()
         if self._componentValues is noValue:
             pos = 0
 
         else:
             pos = len(self._componentValues)
 
-        self[pos] = value
+        self.setComponentByPosition(pos, value)
 
     def count(self, value):
         return list(self._componentValues.values()).count(value)
@@ -1731,9 +1733,11 @@ class SequenceOfAndSetOfBase(base.ConstructedAsn1Type):
             raise ValueError(exc)
 
     def reverse(self):
+        self._markMutable()
         self._componentValues.reverse()
 
     def sort(self, key=None, reverse=False):
+        self._markMutable()
         self._componentValues = dict(
             enumerate(sorted(self._componentValues.values(),
                              key=key, reverse=reverse)))
@@ -1835,12 +1839,32 @@ class SequenceOfAndSetOfBase(base.ConstructedAsn1Type):
                 raise error.PyAsn1Error(
                     'SequenceOf/SetOf index is out of range')
 
+        if self._sealed and idx >= len(self):
+            # A sealed collection has a fixed length: out-of-range
+            # access must not synthesize a new component.
+            if not instantiate:
+                return default
+            raise error.PyAsn1Error(
+                'SequenceOf/SetOf index is out of range')
+
         try:
             componentValue = self._componentValues[idx]
 
         except (KeyError, error.PyAsn1Error):
             if not instantiate:
                 return default
+
+            if self._sealed:
+                # Sealed snapshots never grow on component access.
+                if self.componentType is None:
+                    raise error.PyAsn1Error(
+                        'SequenceOf/SetOf index is out of range')
+                component = self.componentType.clone()
+                # The detached component is exposed through a sealed
+                # snapshot, so make it read-only as well.
+                if isinstance(component, base.ConstructedAsn1Type):
+                    return component._sealSchemaDetached()
+                return component
 
             self.setComponentByPosition(idx)
 
@@ -1895,6 +1919,8 @@ class SequenceOfAndSetOfBase(base.ConstructedAsn1Type):
         IndexError
             When idx > len(self)
         """
+        self._markMutable()
+
         if isinstance(idx, slice):
             indices = tuple(range(len(self)))
             startIdx = indices and indices[idx][0] or 0
@@ -1978,6 +2004,7 @@ class SequenceOfAndSetOfBase(base.ConstructedAsn1Type):
         Has the same effect on |ASN.1| object as it does on :class:`list`
         built-in.
         """
+        self._markMutable()
         self._componentValues = {}
         return self
 
@@ -1987,6 +2014,7 @@ class SequenceOfAndSetOfBase(base.ConstructedAsn1Type):
         See :meth:`isValue` property for more information on the
         distinction between value and schema objects.
         """
+        self._markMutable()
         self._componentValues = noValue
         return self
 
@@ -2089,6 +2117,64 @@ class SequenceOfAndSetOfBase(base.ConstructedAsn1Type):
             return exc
 
         return False
+
+    def _sealImpl(self, active, asValue, useCache=True):
+        inProgress = active.get(id(self))
+        if inProgress is not None:
+            # Either a snapshot of this object is already being built in
+            # this run (a genuine cycle), or the object was reused via
+            # a cached snapshot that has been recorded in the mapping.
+            if getattr(inProgress, '_sealed', False):
+                return inProgress
+            raise error.PyAsn1Error(
+                'Circular reference detected while sealing a %s object' % (self.__class__.__name__,))
+
+        cacheKey = (self._sealVersion, asValue)
+
+        if useCache:
+            cached = self._sealCache.get(cacheKey)
+            if cached is not None:
+                active[id(self)] = cached
+                return cached
+
+        if asValue and not self.isValue:
+            raise error.PyAsn1Error(
+                'Cannot seal %s object: not all components are value '
+                'objects' % (self.__class__.__name__,))
+
+        snapshot = self.__class__(**self.readOnly)
+
+        # Freeze the element type schema as well, so the snapshot keeps
+        # its own read-only copy of any defaulted element state.
+        if isinstance(self.componentType, base.ConstructedAsn1Type):
+            sealedComponentType = self.componentType._sealSchemaForDefault(active)
+            snapshot._readOnly = dict(snapshot._readOnly)
+            snapshot._readOnly['componentType'] = sealedComponentType
+            snapshot.__dict__['componentType'] = sealedComponentType
+        elif isinstance(self.componentType, base.SimpleAsn1Type):
+            sealedComponentType = self.componentType.seal()
+            if sealedComponentType is not self.componentType:
+                snapshot._readOnly = dict(snapshot._readOnly)
+                snapshot._readOnly['componentType'] = sealedComponentType
+                snapshot.__dict__['componentType'] = sealedComponentType
+
+        active[id(self)] = snapshot
+
+        if self._componentValues is not noValue:
+            sealedValues = {}
+            for idx, componentValue in self._componentValues.items():
+                sealedValues[idx] = self._sealChild(
+                    componentValue, active,
+                    asValue and componentValue is not noValue
+                    and componentValue.isValue)
+
+            snapshot._componentValues = sealedValues
+
+        snapshot._sealed = True
+
+        self._sealCache[cacheKey] = snapshot
+
+        return snapshot
 
 class SequenceOf(SequenceOfAndSetOfBase):
     __doc__ = SequenceOfAndSetOfBase.__doc__
@@ -2253,6 +2339,7 @@ class SequenceAndSetBase(base.ConstructedAsn1Type):
                 raise IndexError(exc)
 
     def __setitem__(self, idx, value):
+        self._markMutable()
         if isinstance(idx, str):
             try:
                 self.setComponentByName(idx, value)
@@ -2298,6 +2385,7 @@ class SequenceAndSetBase(base.ConstructedAsn1Type):
                 yield self._dynamicNames[idx], self[idx]
 
     def update(self, *iterValue, **mappingValue):
+        self._markMutable()
         for k, v in iterValue:
             self[k] = v
         for k in mappingValue:
@@ -2309,6 +2397,7 @@ class SequenceAndSetBase(base.ConstructedAsn1Type):
         Has the same effect on |ASN.1| object as it does on :class:`dict`
         built-in.
         """
+        self._markMutable()
         self._componentValues = []
         self._dynamicNames = self.DynamicNames()
         return self
@@ -2319,6 +2408,7 @@ class SequenceAndSetBase(base.ConstructedAsn1Type):
         See :meth:`isValue` property for more information on the
         distinction between value and schema objects.
         """
+        self._markMutable()
         self._componentValues = noValue
         self._dynamicNames = self.DynamicNames()
         return self
@@ -2510,6 +2600,19 @@ class SequenceAndSetBase(base.ConstructedAsn1Type):
                 return componentValue
 
         if componentValue is noValue:
+            if self._sealed:
+                # Sealed snapshots must not grow on component access:
+                # synthesize a detached default/schema value instead.
+                if not self._componentTypeLen:
+                    raise error.PyAsn1Error(
+                        'Component index out of range')
+                componentType = self.componentType.getTypeByPosition(idx)
+                if isinstance(componentType, base.ConstructedAsn1Type):
+                    return componentType.clone(
+                        cloneValueFlag=self.componentType[idx].isDefaulted
+                    )._sealSchemaDetached()
+                return componentType.clone()
+
             self.setComponentByPosition(idx)
 
         componentValue = self._componentValues[idx]
@@ -2555,6 +2658,7 @@ class SequenceAndSetBase(base.ConstructedAsn1Type):
         -------
         self
         """
+        self._markMutable()
         componentType = self.componentType
         componentTypeLen = self._componentTypeLen
 
@@ -2720,6 +2824,138 @@ class SequenceAndSetBase(base.ConstructedAsn1Type):
             return exc
 
         return False
+
+    def _iterSealedComponents(self):
+        """Yield ``(idx, name-or-None, component)`` of present components.
+
+        Only components physically present at :meth:`seal` time are
+        yielded; missing optional/defaulted fields (``noValue`` holes)
+        are skipped. This powers sealed value iteration and native
+        export without instantiating missing fields.
+        """
+        if self._componentValues is noValue:
+            return
+
+        hasNamedTypes = bool(self._componentTypeLen)
+
+        for idx, componentValue in enumerate(self._componentValues):
+            if componentValue is noValue:
+                continue
+
+            if hasNamedTypes:
+                name = self.componentType.getNameByPosition(idx)
+            else:
+                name = self._dynamicNames.getNameByPosition(idx)
+
+            yield idx, name, componentValue
+
+    def _sealPrepareValues(self, asValue):
+        """Collect and, if needed, instantiate components to seal.
+
+        Missing mandatory components of a value object are instantiated
+        with the same semantics as regular component access; optional and
+        defaulted components retain their missing (``noValue``) state.
+        """
+        if self._componentValues is noValue:
+            return noValue
+
+        sourceValues = list(self._componentValues)
+
+        if asValue and self._componentTypeLen:
+            for idx, namedType in enumerate(self.componentType.namedTypes):
+                if namedType.isOptional or namedType.isDefaulted:
+                    continue
+
+                if idx >= len(sourceValues):
+                    raise error.PyAsn1Error(
+                        'Cannot seal %s object: component index %s is out '
+                        'of range' % (self.__class__.__name__, idx))
+
+                componentValue = sourceValues[idx]
+
+                if componentValue is noValue or not componentValue.isValue:
+                    componentType = self.componentType.getTypeByPosition(idx)
+                    if isinstance(componentType, base.ConstructedAsn1Type):
+                        componentValue = componentType.clone(
+                            cloneValueFlag=namedType.isDefaulted)
+                    else:
+                        componentValue = componentType.clone()
+
+                    sourceValues[idx] = componentValue
+
+                    if not componentValue.isValue:
+                        raise error.PyAsn1Error(
+                            'Cannot seal %s object: missing mandatory '
+                            'component "%s"'
+                            % (self.__class__.__name__, namedType.name))
+
+        return sourceValues
+
+    def _sealImpl(self, active, asValue, useCache=True):
+        inProgress = active.get(id(self))
+        if inProgress is not None:
+            if getattr(inProgress, '_sealed', False):
+                return inProgress
+            raise error.PyAsn1Error(
+                'Circular reference detected while sealing a %s object' % (self.__class__.__name__,))
+
+        cacheKey = (self._sealVersion, asValue)
+
+        if useCache:
+            cached = self._sealCache.get(cacheKey)
+            if cached is not None:
+                active[id(self)] = cached
+                return cached
+
+        # Build the list of components to freeze. A public seal() of a
+        # value object must capture exactly what regular encoding would
+        # emit, so missing mandatory fields are instantiated the same way
+        # component access / encoder iteration would instantiate them;
+        # optional and defaulted fields keep their missing (noValue)
+        # state. Schema-mode sealing (used for embedded schema objects)
+        # never instantiates anything.
+        sourceValues = self._sealPrepareValues(asValue)
+
+        snapshot = self.__class__(**self.readOnly)
+
+        # Freeze the field descriptors (incl. their DEFAULT values) so
+        # that later mutations of class-level schemas cannot leak into
+        # this snapshot. Only NamedTypes collections carry descriptors.
+        if self._componentTypeLen:
+            snapshot._readOnly = dict(snapshot._readOnly)
+            sealedComponentType = self.componentType.seal(active)
+            snapshot._readOnly['componentType'] = sealedComponentType
+            snapshot.__dict__['componentType'] = sealedComponentType
+
+        active[id(self)] = snapshot
+
+        if sourceValues is not noValue:
+            sealedValues = []
+            for idx, componentValue in enumerate(sourceValues):
+                if componentValue is noValue:
+                    sealedValues.append(noValue)
+                else:
+                    sealedValues.append(self._sealChild(
+                        componentValue, active,
+                        asValue and componentValue.isValue))
+
+            snapshot._componentValues = sealedValues
+
+        # Preserve dynamically added (schema-less) fields.
+        if not self._componentTypeLen:
+            snapshot._dynamicNames = self._dynamicNames
+
+        self._sealSnapshotHook(snapshot)
+
+        snapshot._sealed = True
+
+        self._sealCache[cacheKey] = snapshot
+
+        return snapshot
+
+    def _sealSnapshotHook(self, snapshot):
+        """Subclass hook (e.g. CHOICE stores the selected branch index)."""
+        pass
 
     def prettyPrint(self, scope=0):
         """Return an object representation string.
@@ -3079,6 +3315,22 @@ class Choice(Set):
     def getComponentByPosition(self, idx, default=noValue, instantiate=True):
         __doc__ = Set.__doc__
 
+        if self._sealed:
+            # Sealed CHOICE exposes only its chosen branch; other
+            # branches are synthesized on demand and never stored.
+            if self._currentIdx != idx:
+                if not instantiate:
+                    return default
+                componentType = self.componentType.getTypeByPosition(idx)
+                if isinstance(componentType, base.ConstructedAsn1Type):
+                    return componentType.clone()._sealSchemaDetached()
+                return componentType.clone()
+
+            componentValue = self._componentValues[idx]
+            if default is noValue or componentValue.isValue:
+                return componentValue
+            return default
+
         if self._currentIdx is None or self._currentIdx != idx:
             return Set.getComponentByPosition(self, idx, default=default,
                                               instantiate=instantiate)
@@ -3122,12 +3374,17 @@ class Choice(Set):
         -------
         self
         """
+        self._markMutable()
         oldIdx = self._currentIdx
         Set.setComponentByPosition(self, idx, value, verifyConstraints, matchTags, matchConstraints)
         self._currentIdx = idx
         if oldIdx is not None and oldIdx != idx:
             self._componentValues[oldIdx] = noValue
         return self
+
+    def _sealSnapshotHook(self, snapshot):
+        # Preserve the CHOICE branch selected at seal time.
+        snapshot._currentIdx = self._currentIdx
 
     @property
     def effectiveTagSet(self):
@@ -3217,7 +3474,33 @@ class Choice(Set):
 
         return componentValue is not noValue and componentValue.isValue
 
+    def _sealPrepareValues(self, asValue):
+        # CHOICE has exactly one chosen branch; all other positions must
+        # stay missing instead of being instantiated as mandatory fields.
+        if self._componentValues is noValue:
+            return noValue
+
+        sourceValues = list(self._componentValues)
+
+        if asValue and self._currentIdx is not None:
+            chosen = sourceValues[self._currentIdx]
+            if chosen is noValue or not chosen.isValue:
+                raise error.PyAsn1Error(
+                    'Cannot seal %s object: chosen CHOICE component is not '
+                    'a value' % (self.__class__.__name__,))
+
+        return sourceValues
+
+    def _sealImpl(self, active, asValue, useCache=True):
+        if asValue and self._currentIdx is None:
+            raise error.PyAsn1Error(
+                'Cannot seal %s object: no CHOICE component is chosen'
+                % (self.__class__.__name__,))
+
+        return Set._sealImpl(self, active, asValue, useCache=useCache)
+
     def clear(self):
+        self._checkWritable()
         self._currentIdx = None
         return Set.clear(self)
 

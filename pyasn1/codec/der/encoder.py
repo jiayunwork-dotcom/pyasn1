@@ -8,6 +8,7 @@ import warnings
 
 from pyasn1 import error
 from pyasn1.codec.cer import encoder
+from pyasn1.type import base
 from pyasn1.type import univ
 
 __all__ = ['Encoder', 'encode']
@@ -70,6 +71,23 @@ class SingleItemEncoder(encoder.SingleItemEncoder):
 
 class Encoder(encoder.Encoder):
     SINGLE_ITEM_ENCODER = SingleItemEncoder
+
+    def __call__(self, pyObject, asn1Spec=None, **options):
+        require_sealed = options.pop('require_sealed', False)
+
+        if require_sealed:
+            if asn1Spec is not None:
+                raise error.PyAsn1Error(
+                    'asn1Spec is not supported when require_sealed is set')
+
+            if not isinstance(pyObject, base.Asn1Item) or not getattr(
+                    pyObject, 'isSealed', False):
+                raise error.PyAsn1Error(
+                    'Only sealed ASN.1 values can be encoded when '
+                    'require_sealed is set, got %r' % (pyObject,))
+
+        return self._singleItemEncoder(
+            pyObject, asn1Spec=asn1Spec, **options)
 
 
 #: Turns ASN.1 object into DER octet stream.

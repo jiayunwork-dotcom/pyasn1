@@ -272,6 +272,32 @@ class SimpleAsn1Type(Asn1Type):
 
         self._value = value
 
+        # Simple ASN.1 types are immutable, hence a "sealed" object is
+        # indistinguishable from the regular value object.
+        self._sealed = False
+
+    @property
+    def isSealed(self):
+        """Indicate that |ASN.1| object is a read-only sealed snapshot.
+
+        Returns
+        -------
+        : :class:`bool`
+            :obj:`True` if this object was produced by :meth:`seal` and
+            can not be modified, :obj:`False` otherwise.
+        """
+        return self._sealed
+
+    def seal(self):
+        """Return a read-only snapshot preserving this |ASN.1| value.
+
+        Simple |ASN.1| types are immutable, so the value object itself
+        is marked as sealed and returned. Constructed |ASN.1| types are
+        handled by their respective :meth:`seal` implementations.
+        """
+        self._sealed = True
+        return self
+
     def __repr__(self):
         representation = '%s %s object' % (
             self.__class__.__name__, self.isValue and 'value' or 'schema')
@@ -511,6 +537,149 @@ class ConstructedAsn1Type(Asn1Type):
         readOnly.update(kwargs)
 
         Asn1Type.__init__(self, **readOnly)
+
+        # Read-only snapshot state. A sealed object refuses any public
+        # write operation. ``_sealVersion`` is bumped on every mutation,
+        # allowing cached snapshots to be invalidated and reused.
+        self._sealed = False
+        self._sealVersion = 0
+        # Mapping of (version, asValue flag) -> sealed snapshot built from
+        # this object while it was at that version.
+        self._sealCache = {}
+
+    @property
+    def isSealed(self):
+        """Indicate that |ASN.1| object is a read-only sealed snapshot.
+
+        Returns
+        -------
+        : :class:`bool`
+            :obj:`True` if this object was produced by :meth:`seal` and
+            can not be modified, :obj:`False` otherwise.
+        """
+        return self._sealed
+
+    def _checkWritable(self):
+        """Raise :class:`TypeError` when this object is sealed."""
+        if self._sealed:
+            raise TypeError(
+                '%s object is sealed and does not support modification'
+                % self.__class__.__name__)
+
+    def _markMutable(self):
+        """Guard a public mutation and invalidate cached snapshots."""
+        self._checkWritable()
+        self._sealVersion += 1
+        self._sealCache = {}
+
+    def __delitem__(self, idx):
+        # Explicitly reject deletion against sealed snapshots instead of
+        # falling back to Python's default TypeError message.
+        self._checkWritable()
+        # Preserve historical behaviour for mutable objects: constructed
+        # types never supported item deletion.
+        raise TypeError(
+            '%s object does not support item deletion'
+            % self.__class__.__name__)
+
+    @staticmethod
+    def _sealChild(component, active, asValue):
+        """Recursively seal one component, preserving object identity.
+
+        The same mutable sub-object reachable from several places is
+        sealed only once so that all references in the snapshot point to
+        the very same sealed object. Circular references are rejected.
+
+        *active* maps the identity of every original object already
+        visited during this sealing run to its freshly built snapshot.
+        It is intentionally local to one run: a snapshot produced by an
+        earlier run never shadows a re-sealing of a modified original.
+        """
+        if component is noValue:
+            return component
+
+        if isinstance(component, ConstructedAsn1Type):
+            return component._sealImpl(active, asValue)
+
+        # Simple ASN.1 types are immutable.
+        return component.seal()
+
+    def _sealSchemaDetached(self):
+        """Seal a freshly cloned, detached schema-only component.
+
+        Used when a missing field of a sealed snapshot is read: the
+        synthesized object must behave read-only even though it is not
+        a complete ASN.1 value. It is detached from the snapshot's
+        storage, so no cross-run cache participates.
+        """
+        if isinstance(self, ConstructedAsn1Type):
+            return self._sealImpl(active={}, asValue=False, useCache=False)
+
+        return self.seal()
+
+    def _sealSchemaForDefault(self, active):
+        """Seal a schema object referenced by a DEFAULT field descriptor.
+
+        The schema may carry default component values, which have to be
+        frozen as part of the snapshot. Sharing/cycle detection uses the
+        same per-run mapping as regular value sealing.
+        """
+        identity = id(self)
+
+        inProgress = active.get(identity)
+        if inProgress is not None:
+            if getattr(inProgress, '_sealed', False):
+                return inProgress
+            raise error.PyAsn1Error(
+                'Circular reference detected while sealing a %s default'
+                % self.__class__.__name__)
+
+        return self._sealImpl(active=active, asValue=False, useCache=False)
+
+    def _sealImpl(self, active, asValue, useCache=True):
+        """Build the actual sealed snapshot; implemented by each base type."""
+        raise error.PyAsn1Error('Method not implemented')
+
+    def seal(self):
+        """Return a read-only snapshot preserving this |ASN.1| value.
+
+        The snapshot retains the ASN.1 type (tags, field order, CHOICE
+        branch and field values) and is detached from the original
+        object: later changes of the original or of any of its
+        components do not affect the snapshot.
+
+        Raises
+        ------
+        ~pyasn1.error.PyAsn1Error
+            On a missing mandatory component, an unchosen CHOICE branch
+            or a circular reference.
+        """
+        if self._sealed:
+            return self
+
+        # A public seal() captures an ASN.1 *value*. A pure schema object
+        # (no component assigned at all) has no value to snapshot. Any
+        # object carrying at least one component is sealed as a value:
+        # missing mandatory components are either instantiated or cause
+        # seal() to fail.
+        if not self.isValue and self._isSchemaOnly():
+            raise error.PyAsn1Error(
+                'Cannot seal %s object: it is not a complete ASN.1 value'
+                % self.__class__.__name__)
+
+        # The top-level object always gets a fresh snapshot even if an
+        # earlier snapshot is cached; object-level caches are only used
+        # for sharing unmodified sub-objects across sealing runs.
+        return self._sealImpl(
+            active={}, asValue=True, useCache=False)
+
+    def _isSchemaOnly(self):
+        """Return :obj:`True` when no component value has been assigned."""
+        componentValues = self._componentValues
+
+        return (componentValues is noValue
+                or not any(component is not noValue
+                           for component in componentValues))
 
     def _moveSizeSpec(self, **kwargs):
         # backward compatibility, unused

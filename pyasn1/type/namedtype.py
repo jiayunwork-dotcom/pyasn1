@@ -7,6 +7,7 @@
 import sys
 
 from pyasn1 import error
+from pyasn1.type import base
 from pyasn1.type import tag
 from pyasn1.type import tagmap
 
@@ -93,6 +94,29 @@ class NamedType(object):
 
     def getType(self):
         return self.asn1Object
+
+    def seal(self, active):
+        """Return a field descriptor whose ASN.1 type is sealed.
+
+        Field descriptors themselves are immutable; only the embedded
+        ASN.1 type object (which may hold a mutable DEFAULT value) is
+        replaced by its read-only snapshot.
+        """
+        asn1Object = self.asn1Object
+
+        if isinstance(asn1Object, base.ConstructedAsn1Type):
+            sealedObject = asn1Object._sealSchemaForDefault(active)
+
+        elif isinstance(asn1Object, base.SimpleAsn1Type):
+            sealedObject = asn1Object.seal()
+
+        else:
+            sealedObject = asn1Object
+
+        if sealedObject is asn1Object:
+            return self
+
+        return self.__class__(self.name, sealedObject, openType=self.openType)
 
 
 class OptionalNamedType(NamedType):
@@ -223,6 +247,22 @@ class NamedTypes(object):
 
     def clone(self):
         return self.__class__(*self.__namedTypes)
+
+    def seal(self, active):
+        """Return a copy whose embedded ASN.1 types are sealed.
+
+        Sealing the field descriptors freezes DEFAULT values held by
+        schema objects so that a sealed snapshot can never observe
+        later mutations made through the class-level schema.
+        """
+        sealedTypes = tuple(namedType.seal(active)
+                            for namedType in self.__namedTypes)
+
+        if all(sealed is original
+               for sealed, original in zip(sealedTypes, self.__namedTypes)):
+            return self
+
+        return self.__class__(*sealedTypes)
 
     class PostponedError(object):
         def __init__(self, errorMsg):

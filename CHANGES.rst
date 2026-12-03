@@ -1,6 +1,21 @@
 Revision 0.6.3 (unreleased)
 --------------------------
 
+- Added read-only snapshots to constructed ASN.1 types via the new
+  ``value.seal()`` method. A sealed snapshot preserves the ASN.1 type,
+  tags, field order, CHOICE branch and field values; it is detached from
+  the original object, so later mutations (including mutations of shared
+  sub-objects and constructed DEFAULT values) never affect an existing
+  snapshot. The same sub-object reachable from several places keeps its
+  identity within the snapshot, and unmodified sub-objects are reused
+  across snapshots. Sealed objects reject all public write operations
+  with :class:`TypeError`, while missing optional/defaulted components
+  stay missing. Sealing raises :class:`pyasn1.error.PyAsn1Error` on a
+  missing mandatory component, an unchosen CHOICE or a circular
+  reference. The DER and native encoders accept the new
+  ``require_sealed=True`` option, which restricts encoding to sealed
+  values and rejects any non-None ``asn1Spec``; omitting the option
+  preserves the previous behaviour.
 - Added ``frame_limits=(B, D)`` to the BER and DER
   ``StreamingDecoder`` and ``decode`` APIs for continuously streamed
   ASN.1 records.  ``B`` bounds the total per-record octet count (header

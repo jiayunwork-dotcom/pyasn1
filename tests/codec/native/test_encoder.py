@@ -134,6 +134,108 @@ class AnyEncoderTestCase(BaseTestCase):
         assert encoder.encode(self.s) == b'fox'
 
 
+class SealedEncoderTestCase(BaseTestCase):
+    def _buildSequence(self):
+        class Description(univ.Sequence):
+            componentType = namedtype.NamedTypes(
+                namedtype.NamedType('place-holder', univ.Null('')),
+                namedtype.OptionalNamedType('first-name', univ.OctetString('')),
+                namedtype.DefaultedNamedType('age', univ.Integer(33)),
+            )
+
+        description = Description()
+        description['place-holder'] = univ.Null('')
+        return description
+
+    def testOnlyPresentFieldsAreExported(self):
+        value = self._buildSequence()
+        value['first-name'] = 'abc'
+
+        exported = encoder.encode(value.seal(), require_sealed=True)
+
+        assert exported == {
+            'place-holder': None,
+            'first-name': b'abc',
+        }
+        assert 'age' not in exported
+
+    def testExplicitDefaultIsRetained(self):
+        value = self._buildSequence()
+        value['age'] = 33
+
+        exported = encoder.encode(value.seal(), require_sealed=True)
+
+        assert exported == {'place-holder': None, 'age': 33}
+
+    def testReadingDefaultDoesNotAddKey(self):
+        snapshot = self._buildSequence().seal()
+
+        assert snapshot['age'] == 33
+
+        assert 'age' not in encoder.encode(snapshot, require_sealed=True)
+
+    def testExportedContainerIsIndependent(self):
+        snapshot = self._buildSequence().seal()
+        snapshot['place-holder']  # touch
+
+        first = encoder.encode(snapshot, require_sealed=True)
+        first['injected'] = 'x'
+
+        second = encoder.encode(snapshot, require_sealed=True)
+
+        assert 'injected' not in second
+        assert first is not second
+
+    def testChoiceExport(self):
+        choice = univ.Choice(componentType=namedtype.NamedTypes(
+            namedtype.NamedType('number', univ.Integer(0)),
+            namedtype.NamedType('string', univ.OctetString())))
+        choice['string'] = 'abc'
+
+        assert encoder.encode(choice.seal(), require_sealed=True) == {
+            'string': b'abc'}
+
+    def testSequenceOfExport(self):
+        value = univ.SequenceOf(componentType=univ.Integer())
+        value.extend([1, 2, 3])
+
+        assert encoder.encode(value.seal(), require_sealed=True) == [1, 2, 3]
+
+    def testUnsealedValueRejected(self):
+        try:
+            encoder.encode(self._buildSequence(), require_sealed=True)
+        except PyAsn1Error:
+            pass
+        else:
+            assert 0, 'unsealed value accepted'
+
+    def testAsn1SpecRejected(self):
+        snapshot = self._buildSequence().seal()
+
+        try:
+            encoder.encode(snapshot, asn1Spec=snapshot, require_sealed=True)
+        except PyAsn1Error:
+            pass
+        else:
+            assert 0, 'asn1Spec accepted with require_sealed'
+
+    def testNonAsn1ValueRejected(self):
+        try:
+            encoder.encode('not-an-asn1-item', require_sealed=True)
+        except PyAsn1Error:
+            pass
+        else:
+            assert 0, 'non-ASN.1 value accepted'
+
+    def testDefaultBehaviourUnchanged(self):
+        value = self._buildSequence()
+        value['first-name'] = 'abc'
+        value['age'] = 123
+
+        assert encoder.encode(value) == {
+            'place-holder': None, 'first-name': b'abc', 'age': 123}
+
+
 suite = unittest.TestLoader().loadTestsFromModule(sys.modules[__name__])
 
 if __name__ == '__main__':
