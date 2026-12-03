@@ -6,10 +6,13 @@
 #
 import warnings
 
+from pyasn1 import error
 from pyasn1.codec.cer import decoder
 from pyasn1.type import univ
 
 __all__ = ['decode', 'StreamingDecoder']
+
+FrameLimitError = error.FrameLimitError
 
 
 class BitStringPayloadDecoder(decoder.BitStringPayloadDecoder):

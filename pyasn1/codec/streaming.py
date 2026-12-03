@@ -46,6 +46,14 @@ class CachingStreamWrapper(io.IOBase):
 
         read_from_raw = self._raw.read(n)
 
+        if read_from_raw is None:
+            # A non-blocking raw stream may temporarily have no data.
+            # Give back any cache octets consumed by the read above so
+            # that a retry serves them again instead of losing them.
+            if read_from_cache:
+                self._cache.seek(-len(read_from_cache), os.SEEK_CUR)
+            return None
+
         self._cache.write(read_from_raw)
 
         return read_from_cache + read_from_raw

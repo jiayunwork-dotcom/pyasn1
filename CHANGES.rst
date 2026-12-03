@@ -1,3 +1,19 @@
+Revision 0.6.3 (unreleased)
+--------------------------
+
+- Added ``frame_limits=(B, D)`` to the BER and DER
+  ``StreamingDecoder`` and ``decode`` APIs for continuously streamed
+  ASN.1 records.  ``B`` bounds the total per-record octet count (header
+  included) and ``D`` bounds TLV nesting depth (the top level counts as
+  one layer, explicit tagging and ANY/open-type re-decoding follow the
+  documented depth rules).  An over-limit record is discarded as a whole
+  up to its known top-level endpoint and the streaming iterator yields
+  the new :class:`pyasn1.error.FrameLimitError` with ``limit`` set to
+  ``'bytes'`` or ``'depth'``; the next record is decoded normally.
+  Invalid limits or combining ``frame_limits`` with
+  ``substrateFun``/``tagMap``/``typeMap`` raise :class:`ValueError`.
+  Omitting ``frame_limits`` preserves the previous behaviour.
+
 Revision 0.6.2, released 16-01-2026
 ---------------------------------------
 

@@ -71,6 +71,41 @@ class EndOfStreamError(SubstrateUnderrunError):
     """
 
 
+class FrameLimitError(PyAsn1Error):
+    """A streamed ASN.1 record exceeded the configured frame limits.
+
+    The error is raised by the one-shot ``pyasn1.codec.ber.decode`` /
+    ``pyasn1.codec.der.decode`` helpers when the single (first) top-level
+    TLV frame does not fit the ``frame_limits=(bytes_limit, depth_limit)``
+    constraints.
+
+    The streaming :class:`~pyasn1.codec.ber.decoder.StreamingDecoder`
+    instead *yields* an instance of this class at the end of the rejected
+    frame -- once the whole oversized/over-deep frame has been skipped up
+    to its known top-level endpoint -- and then resumes decoding the next
+    record.  The exceptional case of the top-level header itself not
+    fitting into the byte budget is raised directly (there is no known
+    endpoint to skip to).
+
+    Attributes
+    ----------
+    limit: :py:class:`str`
+        Which limit was violated: ``'bytes'`` for the per-frame octet
+        budget (the header counts towards it) or ``'depth'`` for the
+        TLV nesting budget (the top-level frame counts as layer one).
+    """
+
+    def __init__(self, limit, message=None, *args, **kwargs):
+        self.limit = limit
+        if message is None:
+            message = 'ASN.1 frame %s limit exceeded' % (limit,)
+        # PyAsn1Error does not call the base Exception initializer; set
+        # the standard ``args``/``str`` state explicitly (PyAsn1Error
+        # keeps its own ``_args``/``_kwargs`` convention as well).
+        Exception.__init__(self, message, *args)
+        PyAsn1Error.__init__(self, message, *args, **kwargs)
+
+
 class UnsupportedSubstrateError(PyAsn1Error):
     """Unsupported substrate type to parse as ASN.1 data."""
 

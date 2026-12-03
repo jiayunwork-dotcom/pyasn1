@@ -29,6 +29,26 @@
 .. autoclass:: pyasn1.error.SubstrateUnderrunError
    :members:
 
+.. _error.EndOfStreamError:
+
+.. |EndOfStreamError| replace:: EndOfStreamError
+
+|EndOfStreamError|
+------------------
+
+.. autoclass:: pyasn1.error.EndOfStreamError
+   :members:
+
+.. _error.FrameLimitError:
+
+.. |FrameLimitError| replace:: FrameLimitError
+
+|FrameLimitError|
+-----------------
+
+.. autoclass:: pyasn1.error.FrameLimitError
+   :members:
+
 .. _error.PyAsn1UnicodeError:
 
 .. |PyAsn1UnicodeError| replace:: PyAsn1UnicodeError

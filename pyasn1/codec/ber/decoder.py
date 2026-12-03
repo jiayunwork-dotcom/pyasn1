@@ -17,6 +17,7 @@ from pyasn1.codec.streaming import isEndOfStream
 from pyasn1.codec.streaming import peekIntoStream
 from pyasn1.codec.streaming import readFromStream
 from pyasn1.compat import _MISSING
+from pyasn1.error import FrameLimitError
 from pyasn1.error import PyAsn1Error
 from pyasn1.type import base
 from pyasn1.type import char
@@ -1706,6 +1707,15 @@ class SingleItemDecoder(object):
                 if length == -1 and not self.supportIndefLength:
                     raise error.PyAsn1Error('Indefinite length encoding not supported by this codec')
 
+                # Frame limiting hook (active only for StreamingDecoder(...,
+                # frame_limits=...)): account for the TLV layer whose header
+                # has just been parsed.  A depth violation is raised here,
+                # before the layer value is decoded.  Without a frame
+                # session the legacy decoding path is untouched.
+                frameSession = options.get('_frameSession')
+                if frameSession is not None:
+                    frameSession.note_header(substrate, tagSet, length)
+
                 state = stGetValueDecoder
 
                 if LOG:
@@ -1905,6 +1915,216 @@ class SingleItemDecoder(object):
         yield value
 
 
+# ---------------------------------------------------------------------------
+# Frame-limited streaming decoder
+# ---------------------------------------------------------------------------
+
+#: Maximum number of octets requested from the underlying stream per
+#: discard read while skipping an over-limit top-level frame.
+FRAME_DRAIN_CHUNK_SIZE = 4096
+
+#: Legacy decoder options that cannot be combined with ``frame_limits``
+#: because the framed driver owns header framing and depth accounting.
+_FRAME_FORBIDDEN_OPTIONS = ('substrateFun', 'tagMap', 'typeMap')
+
+
+def validate_frame_limits(frame_limits):
+    """Validate the ``frame_limits=(bytes_limit, depth_limit)`` argument.
+
+    Returns a normalized ``(bytes_limit, depth_limit)`` tuple of plain
+    positive :class:`int` objects, or ``None`` when limits were omitted
+    (in which case the legacy, unbounded decoding path is used).
+
+    Raises
+    ------
+    ValueError
+        If the value is not a pair of positive integers.  :class:`bool`
+        values are rejected even though ``bool`` is an :class:`int`
+        subclass.
+    """
+    if frame_limits is None:
+        return None
+
+    if isinstance(frame_limits, bool) or not isinstance(
+            frame_limits, (tuple, list)) or len(frame_limits) != 2:
+        raise ValueError(
+            'frame_limits must be a (bytes_limit, depth_limit) pair of '
+            'positive integers, got %r' % (frame_limits,))
+
+    bytes_limit, depth_limit = frame_limits
+
+    for name, value in (('bytes', bytes_limit), ('depth', depth_limit)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(
+                'frame_limits %s limit must be a positive integer '
+                '(booleans are not accepted), got %r' % (name, value))
+
+    return bytes_limit, depth_limit
+
+
+class _FrameHeaderBudget(Exception):
+    """Internal signal: the top-level header did not fit into B octets."""
+
+
+class _FrameLimitRejected(Exception):
+    """Internal signal: the current frame violated the depth limit."""
+
+    def __init__(self, limit):
+        self.limit = limit
+
+
+class _FrameStream(object):
+    """Stream proxy with a stable logical cursor for one framed decoder.
+
+    The standard decoder only relies on ``read``/``seek``/``tell`` and the
+    ``markedPosition`` attribute, all of which are routed through this
+    object.  The tracked cursor is adjusted for both reads and seeks so
+    that the frame driver can compute how many octets of the current
+    top-level frame remain to be discarded.
+
+    When ``bound`` is set to the exclusive end offset of the top-level
+    frame, a decoder read that would cross that boundary raises
+    :class:`~pyasn1.error.PyAsn1Error`: sub-values must never consume
+    octets belonging to the following record.
+    """
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._position = 0
+        self.markedPosition = 0
+        self._bound = None
+
+    def read(self, size=-1):
+        if self._bound is not None:
+            if size is None or size < 0:
+                # An unbounded read within a frame is still confined to
+                # the frame's remaining octets.
+                size = max(0, self._bound - self._position)
+            elif self._position + size > self._bound:
+                raise error.PyAsn1Error(
+                    'ASN.1 sub-value read crosses the top-level frame '
+                    'boundary')
+
+        chunk = self._raw.read(size)
+
+        if chunk is None:
+            # A non-blocking stream may temporarily return None.
+            return None
+
+        if chunk:
+            self._position += len(chunk)
+
+        return chunk
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        result = self._raw.seek(offset, whence)
+
+        if whence == os.SEEK_SET:
+            self._position = offset
+        elif whence == os.SEEK_CUR:
+            self._position += offset
+        elif whence == os.SEEK_END and isinstance(result, int):
+            self._position = result
+
+        return result
+
+    def tell(self):
+        return self._position
+
+    def set_bound(self, end):
+        self._bound = end
+
+    def clear_bound(self):
+        self._bound = None
+
+
+class _FrameSession(object):
+    """Per-frame TLV nesting-depth meter.
+
+    Depth is derived from the stack of active
+    :class:`SingleItemDecoder` calls.  A call whose header hook runs has
+    parsed one TLV layer and gets depth ``1 +`` the number of still
+    active ancestor calls that themselves parsed a header.
+
+    Header-less re-dispatch calls (for example an untagged ``CHOICE``
+    re-entering the decoder with the tag/length already parsed) do not
+    add a layer.  Open-type/ANY re-decodes run in a fresh decoder call at
+    the same nesting slot as the ``Any`` component call they replace, so
+    the original layer depth is preserved while genuine child layers of
+    the re-decoded TLV still increment.  End-of-contents sentinels return
+    before the header hook and therefore never count as layers.
+    """
+
+    def __init__(self, depth_limit):
+        self.depth_limit = depth_limit
+        self._stack = []
+
+    def push_call(self, substrate):
+        frame = {'substrate': substrate, 'depth': None}
+        self._stack.append(frame)
+        return frame
+
+    def pop_call(self, frame):
+        try:
+            self._stack.remove(frame)
+        except ValueError:
+            pass
+
+    def note_header(self, substrate, tagSet, length):
+        frame = self._stack[-1]
+        ancestor_layers = sum(
+            1 for ancestor in self._stack[:-1]
+            if ancestor['depth'] is not None)
+        depth = ancestor_layers + 1
+        frame['depth'] = depth
+
+        if depth > self.depth_limit:
+            # Raised right after the layer header was parsed and before
+            # its value is decoded.
+            raise _FrameLimitRejected('depth')
+
+        return depth
+
+
+def _make_framed_item_decoder(base_decoder_cls):
+    """Build a depth-tracking subclass of the codec's SingleItemDecoder."""
+
+    class FramedSingleItemDecoder(base_decoder_cls):
+        def __call__(self, substrate, asn1Spec=None,
+                     tagSet=None, length=None, state=stDecodeTag,
+                     decodeFun=None, substrateFun=None, **options):
+
+            session = options.get('_frameSession')
+
+            if session is None:
+                yield from base_decoder_cls.__call__(
+                    self, substrate, asn1Spec, tagSet, length, state,
+                    decodeFun, substrateFun, **options)
+                return
+
+            frame = session.push_call(substrate)
+            inner = base_decoder_cls.__call__(
+                self, substrate, asn1Spec, tagSet, length, state,
+                decodeFun, substrateFun, **options)
+
+            try:
+                while True:
+                    try:
+                        item = next(inner)
+                    except StopIteration:
+                        break
+
+                    yield item
+            finally:
+                session.pop_call(frame)
+                inner.close()
+
+    FramedSingleItemDecoder.__name__ = (
+        'Framed' + base_decoder_cls.__name__)
+
+    return FramedSingleItemDecoder
+
+
 class StreamingDecoder(object):
     """Create an iterator that turns BER/CER/DER byte stream into ASN.1 objects.
 
@@ -1915,7 +2135,11 @@ class StreamingDecoder(object):
     Parameters
     ----------
     substrate: :py:class:`file`, :py:class:`io.BytesIO`
-        BER/CER/DER serialization in form of a byte stream
+        BER/CER/DER serialization in form of a byte stream.  The stream
+        does not have to be seekable; short reads and ``None`` returns
+        from non-blocking streams are handled by yielding
+        :py:class:`~pyasn1.error.SubstrateUnderrunError` and resuming
+        with the already received octets retained.
 
     Keyword Args
     ------------
@@ -1926,17 +2150,48 @@ class StreamingDecoder(object):
         me required is that ASN.1 structure is encoded in the *IMPLICIT*
         tagging mode.
 
+    frame_limits: :py:class:`tuple` of ``(B, D)``
+        Optional ``(bytes_limit, depth_limit)`` pair of positive integers
+        (booleans are not accepted).  When given, every top-level record
+        must be a definite-length TLV whose total size including its
+        header is at most ``B`` octets and whose TLV nesting depth is at
+        most ``D`` layers (the top-level frame counts as layer one,
+        explicit tagging wrappers count as layers and ANY/open-type
+        re-decoding keeps the original layer count while real nested
+        sub-layers still count; end-of-contents markers do not count).
+
+        An over-limit record is discarded as a whole up to its known
+        top-level endpoint (discard reads request at most 4096 octets at
+        a time and skipped octets are not retained) and the iterator
+        yields a :py:class:`~pyasn1.error.FrameLimitError` with
+        ``limit`` set to ``'bytes'`` or ``'depth'`` *at the endpoint*.
+        Decoding then continues with the next record.  If the top-level
+        header itself cannot be completed within ``B`` octets,
+        :py:class:`~pyasn1.error.FrameLimitError` is raised directly.
+        Top-level indefinite length encodings and other malformed
+        substrates raise :py:class:`~pyasn1.error.PyAsn1Error`;
+        end of stream in the middle of a record raises
+        :py:class:`~pyasn1.error.EndOfStreamError`.
+
+        ``frame_limits`` cannot be combined with the legacy
+        ``substrateFun``, ``tagMap`` or ``typeMap`` options; doing so
+        raises :py:class:`ValueError`.  When ``frame_limits`` is omitted
+        the decoder behaves exactly as before.
+
     Yields
     ------
-    : :py:class:`~pyasn1.type.base.PyAsn1Item`, :py:class:`~pyasn1.error.SubstrateUnderrunError`
-        Decoded ASN.1 object (possibly, nested) or
-        :py:class:`~pyasn1.error.SubstrateUnderrunError` object indicating
-        insufficient BER/CER/DER serialization on input to fully recover ASN.1
-        objects from it.
+    : :py:class:`~pyasn1.type.base.PyAsn1Item`,
+      :py:class:`~pyasn1.error.SubstrateUnderrunError`,
+      :py:class:`~pyasn1.error.FrameLimitError`
+        Decoded ASN.1 object, an underrun marker indicating that more
+        input is needed (call the iterator again after making more data
+        available), or -- only in framed mode -- a frame limit rejection
+        delivered once the rejected frame has been fully skipped.
 
-        In the latter case the caller is advised to ensure some more data in
-        the input stream, then call the iterator again. The decoder will resume
-        the decoding process using the newly arrived data.
+        In the underrun case the caller is advised to ensure some more
+        data in the input stream, then call the iterator again. The
+        decoder will resume the decoding process using the newly arrived
+        data.  No half-decoded value is ever yielded.
 
         The `context` property of :py:class:`~pyasn1.error.SubstrateUnderrunError`
         object might hold a reference to the partially populated ASN.1 object
@@ -1944,9 +2199,12 @@ class StreamingDecoder(object):
 
     Raises
     ------
-    ~pyasn1.error.PyAsn1Error, ~pyasn1.error.EndOfStreamError
+    ~pyasn1.error.PyAsn1Error, ~pyasn1.error.EndOfStreamError,
+    ~pyasn1.error.FrameLimitError
         `PyAsn1Error` on deserialization error, `EndOfStreamError` on
-         premature stream closure.
+        premature stream closure inside a record and
+        `FrameLimitError` when the top-level header alone exhausts the
+        byte budget (other limit violations are yielded instead).
 
     Examples
     --------
@@ -1978,17 +2236,75 @@ class StreamingDecoder(object):
         >>>
         SequenceOf:
          1 2 3
+
+    Enforce per-record byte and nesting limits while scanning a stream
+    of records; an over-limit record is skipped and reported, the next
+    record is still decoded:
+
+    .. code-block:: pycon
+
+        >>> records = (
+        ...     b'\x02\x01\x01'                       # INTEGER 1, 3 bytes
+        ...     + b'0\x82\x01\x00' + b'...'           # oversized frame
+        ...     + b'\x02\x01\x02')                     # INTEGER 2
+        >>>
+        >>> for item in StreamingDecoder(
+        ...         io.BytesIO(records), frame_limits=(16, 4)):
+        ...     if isinstance(item, error.FrameLimitError):
+        ...         print('rejected frame:', item.limit)
+        ...     else:
+        ...         print('decoded:', item)
+        >>>
+        rejected frame: bytes
+        decoded: 2
     """
 
     SINGLE_ITEM_DECODER = SingleItemDecoder
 
-    def __init__(self, substrate, asn1Spec=None, **options):
+    def __init__(self, substrate=None, asn1Spec=None, frame_limits=None,
+                 source=None, data=None, **options):
+        # ``source``/``data`` are descriptive aliases for the historical
+        # ``substrate`` argument used in the frame-limited API docs.
+        if substrate is None:
+            substrate = source if source is not None else data
+
+        if substrate is None:
+            raise TypeError(
+                'StreamingDecoder() requires a byte stream substrate '
+                '(positional, or via the source/data keyword)')
+
+        limits = validate_frame_limits(frame_limits)
+
+        if limits is not None:
+            for option_name in _FRAME_FORBIDDEN_OPTIONS:
+                if option_name in options:
+                    raise ValueError(
+                        'frame_limits cannot be combined with the legacy '
+                        '%r option' % option_name)
+
+        self._frame_limits = limits
         self._singleItemDecoder = self.SINGLE_ITEM_DECODER(**options)
         self._substrate = asSeekableStream(substrate)
         self._asn1Spec = asn1Spec
         self._options = options
 
+        if limits is None:
+            self._frame_stream = None
+            self._framedItemDecoder = None
+        else:
+            # Reuse one depth-tracking decoder instance (with its tag
+            # caches) for all frames of this stream.
+            self._framedItemDecoder = _make_framed_item_decoder(
+                self.SINGLE_ITEM_DECODER)(**options)
+            self._frame_stream = _FrameStream(self._substrate)
+
     def __iter__(self):
+        if self._frame_limits is None:
+            return self._iter_legacy()
+
+        return self._iter_framed()
+
+    def _iter_legacy(self):
         while True:
             for asn1Object in self._singleItemDecoder(
                     self._substrate, self._asn1Spec, **self._options):
@@ -2003,6 +2319,187 @@ class StreamingDecoder(object):
             if chunk:
                 break
 
+    # -- frame-limited iteration -----------------------------------------
+
+    def _iter_framed(self):
+        stream = self._frame_stream
+        bytes_limit, depth_limit = self._frame_limits
+
+        while True:
+            frame_start = stream.tell()
+
+            # First octet probe.  An empty read at a frame boundary means
+            # a clean end of stream (normal completion only happens
+            # between records).  None means a non-blocking source has no
+            # data right now.
+            first_chunk = stream.read(1)
+
+            if first_chunk is None:
+                yield error.SubstrateUnderrunError()
+                continue
+
+            if not first_chunk:
+                return
+
+            first_octet = ord(first_chunk[:1])
+
+            try:
+                header_len, content_length = yield from self._read_top_header(
+                    stream, first_octet, bytes_limit)
+            except _FrameHeaderBudget:
+                # The top-level header is incomplete even though the byte
+                # budget is exhausted; its endpoint is unknown so the
+                # error is raised instead of yielding at an endpoint.
+                raise error.FrameLimitError('bytes')
+
+            frame_end = frame_start + header_len + content_length
+
+            if header_len + content_length > bytes_limit:
+                # The complete definite-length frame exceeds B: discard
+                # its value up to the known endpoint, then report at the
+                # endpoint and start counting the next record anew.
+                yield from self._discard_frame(
+                    stream, frame_end - stream.tell())
+                yield error.FrameLimitError('bytes')
+                continue
+
+            # The frame is within the byte budget: rewind to its first
+            # octet and let the standard codec apply its BER/DER/CER
+            # syntax and the supplied schema.
+            stream.seek(frame_start, os.SEEK_SET)
+            stream.set_bound(frame_end)
+
+            session = _FrameSession(depth_limit)
+            decoder_gen = self._framedItemDecoder(
+                stream, self._asn1Spec, _frameSession=session,
+                **self._options)
+
+            value = noValue
+            rejected = None
+
+            try:
+                for item in decoder_gen:
+                    if isinstance(item, SubstrateUnderrunError):
+                        yield item
+                    else:
+                        value = item
+                        break
+            except _FrameLimitRejected as exc:
+                rejected = exc
+            finally:
+                decoder_gen.close()
+                stream.clear_bound()
+
+            if rejected is not None:
+                # Depth limit was diagnosed right after a layer header;
+                # skip the remainder of the top-level frame to its known
+                # endpoint before delivering the rejection.
+                yield from self._discard_frame(
+                    stream, frame_end - stream.tell())
+                yield error.FrameLimitError(rejected.limit)
+                continue
+
+            # A complete value is handed out only now; no next record has
+            # been read yet.
+            yield value
+
+    def _read_top_header(self, stream, first_octet, bytes_limit):
+        """Parse the definite-length top-level TLV header.
+
+        Yields :class:`~pyasn1.error.SubstrateUnderrunError` markers
+        while octets are temporarily unavailable and returns
+        ``(header_length, content_length)``.
+
+        Raises ``_FrameHeaderBudget`` when ``bytes_limit`` octets have
+        been consumed before the header is complete and
+        :class:`~pyasn1.error.PyAsn1Error` for an indefinite top-level
+        length (framed mode only accepts definite-length top-level TLV).
+        """
+        header_len = 1
+        octet = first_octet
+
+        # Tag: long form uses continuation octets.
+        if octet & 0x1F == 0x1F:
+            while True:
+                if header_len >= bytes_limit:
+                    raise _FrameHeaderBudget()
+
+                octet = yield from self._read_header_octet(stream)
+                header_len += 1
+
+                if not (octet & 0x80):
+                    break
+
+        # Length: first octet.
+        if header_len >= bytes_limit:
+            raise _FrameHeaderBudget()
+
+        length_first = yield from self._read_header_octet(stream)
+        header_len += 1
+
+        if length_first < 0x80:
+            content_length = length_first
+
+        elif length_first == 0x80:
+            raise error.PyAsn1Error(
+                'Indefinite-length top-level frame is not supported by '
+                'frame_limits')
+
+        else:
+            length_octet_count = length_first & 0x7F
+            content_length = 0
+
+            for _ in range(length_octet_count):
+                if header_len >= bytes_limit:
+                    raise _FrameHeaderBudget()
+
+                octet = yield from self._read_header_octet(stream)
+                header_len += 1
+                content_length = (content_length << 8) | octet
+
+        return header_len, content_length
+
+    @staticmethod
+    def _read_header_octet(stream):
+        """Yield underrun markers until one header octet is available.
+
+        The octet is returned as the generator's result value.
+        """
+        octet = None
+
+        for chunk in readFromStream(stream, 1, {}):
+            if isinstance(chunk, SubstrateUnderrunError):
+                yield chunk
+            else:
+                octet = chunk[0]
+
+        return octet
+
+    @staticmethod
+    def _discard_frame(stream, remaining):
+        """Discard ``remaining`` frame octets without retaining them.
+
+        Every underlying read requests at most
+        :data:`FRAME_DRAIN_CHUNK_SIZE` octets.  ``None`` reads yield a
+        :class:`~pyasn1.error.SubstrateUnderrunError` so the caller can
+        resume after more data arrives; an empty read means the source
+        ended inside the frame.
+        """
+        while remaining > 0:
+            chunk_size = min(FRAME_DRAIN_CHUNK_SIZE, remaining)
+            chunk = stream.read(chunk_size)
+
+            if chunk is None:
+                yield error.SubstrateUnderrunError()
+                continue
+
+            if not chunk:
+                raise error.EndOfStreamError(
+                    'Unexpected end of stream while discarding an '
+                    'over-limit frame')
+
+            remaining -= len(chunk)
+
 
 class Decoder(object):
     """Create a BER decoder object.
@@ -2012,7 +2509,8 @@ class Decoder(object):
     STREAMING_DECODER = StreamingDecoder
 
     @classmethod
-    def __call__(cls, substrate, asn1Spec=None, **options):
+    def __call__(cls, substrate=None, asn1Spec=None, frame_limits=None,
+                 data=None, source=None, **options):
         """Turns BER/CER/DER octet stream into an ASN.1 object.
 
         Takes BER/CER/DER octet-stream in form of :py:class:`bytes`
@@ -2033,6 +2531,20 @@ class Decoder(object):
             Depending on the ASN.1 structure being decoded, `asn1Spec` may or
             may not be required. Most common reason for it to require is that
             ASN.1 structure is encoded in *IMPLICIT* tagging mode.
+
+        frame_limits: :py:class:`tuple` of ``(B, D)``
+            Optional ``(bytes_limit, depth_limit)`` pair of positive
+            integers (booleans are rejected).  When given, only the first
+            top-level definite-length TLV record is decoded under the
+            same per-frame byte and nesting limits as
+            :class:`StreamingDecoder`.  On success the usual
+            ``(asn1Object, remainder)`` tuple is returned; if the first
+            frame exceeds either limit,
+            :class:`~pyasn1.error.FrameLimitError` is raised directly
+            (its ``limit`` attribute is ``'bytes'`` or ``'depth'``).
+            Cannot be combined with ``substrateFun``, ``tagMap`` or
+            ``typeMap``; invalid arguments raise :class:`ValueError`.
+            When omitted, the historical decoding behaviour is used.
 
         substrateFun: :py:class:`Union[
                 Callable[[pyasn1.type.base.PyAsn1Item, bytes, int],
@@ -2091,7 +2603,41 @@ class Decoder(object):
             1 2 3
 
         """
+        # ``data``/``source`` are descriptive aliases for the historical
+        # ``substrate`` argument used by the frame-limited API.
+        if substrate is None:
+            substrate = data if data is not None else source
+
+        if substrate is None:
+            raise TypeError(
+                'decode() requires a byte substrate (positional, or via '
+                'the data/source keyword)')
+
         substrate = asSeekableStream(substrate)
+
+        limits = validate_frame_limits(frame_limits)
+
+        if limits is not None:
+            # One-shot framed decode: only the first record is handled.
+            # Limit rejections are delivered as yielded FrameLimitError
+            # objects by the streaming iterator and raised here.
+            streamingDecoder = cls.STREAMING_DECODER(
+                substrate, asn1Spec, frame_limits=limits, **options)
+
+            for asn1Object in streamingDecoder:
+                if isinstance(asn1Object, SubstrateUnderrunError):
+                    raise error.SubstrateUnderrunError('Short substrate on input')
+
+                if isinstance(asn1Object, error.FrameLimitError):
+                    raise asn1Object
+
+                try:
+                    tail = next(readFromStream(substrate))
+
+                except error.EndOfStreamError:
+                    tail = b''
+
+                return asn1Object, tail
 
         if "substrateFun" in options:
             origSubstrateFun = options["substrateFun"]
